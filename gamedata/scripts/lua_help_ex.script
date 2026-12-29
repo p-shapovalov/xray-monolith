@@ -849,6 +849,19 @@
         function nearest_object(vector pos, float radius) -> game_object obj, float distance // closest game object within radius metres, nil and 0 when nothing is in range
         function nearest_object(vector pos, float radius, int clsid) -> game_object obj, float distance // same limited to one class id, a negative clsid matches any
 
+        // Can the player see an upright box standing on pos, half_width metres to each side along x and z and height metres tall.
+        // Both functions answer for the last drawn frame. Ask on actor_on_update: later in a frame the camera is already updated,
+        // and a moving camera reads as doubt. After a script moves the camera or the actor ask on the next update
+        // box_in_view is false when the whole box is behind the camera or past one edge of the screen, walls and distance do not count.
+        // margin moves every edge of the screen outwards: 0 not at all, 0.1 by a tenth of the way from the centre to the edge
+        // box_occluded is true when the renderer's occlusion map covers the box (by_map) or static geometry blocks the rays to 14 points
+        // of it, corners, middle and top, so keep it about the size of a body. Glass, foliage and objects block nothing
+        // In doubt box_in_view is true and box_occluded false: no level, loading and precache, a negative or not finite argument.
+        // Also for box_in_view a second viewport scope frame or a camera that moved, turned, rolled or zoomed since the drawn frame,
+        // for box_occluded a camera that jumped since the drawn frame or is inside the box
+        bool box_in_view(vector pos, float half_width, float height, float margin)
+        function box_occluded(vector pos, float half_width, float height) -> bool occluded, bool by_map
+
         // Post-Process Effectors
         float get_pp_effector_factor(int id)
         float get_pp_effector_length(int id)
