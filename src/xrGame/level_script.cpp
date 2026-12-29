@@ -2401,6 +2401,189 @@ void ui2world_offscreen(Fvector& pos, Fvector& res, u16& obj_id)
 	ui2world_offscreen(Fvector2().set(pos.x, pos.y), res, obj_id);
 }
 
+extern ENGINE_API BOOL g_appLoaded;
+
+// Until the precache ends the last drawn frame can still have the camera of the previous level or save
+static bool level_is_drawn()
+{
+	return g_pGameLevel && g_pGameLevel->bReady && g_appLoaded && !Device.dwPrecacheFrame;
+}
+
+// False when the sizes are negative or a number is not finite
+static bool standing_box(const Fvector& pos, float half_width, float height, Fbox& box)
+{
+	box.set(pos.x - half_width, pos.y, pos.z - half_width, pos.x + half_width, pos.y + height, pos.z + half_width);
+	return _valid(box.min) && _valid(box.max) && box.is_valid();
+}
+
+// Clip space of the last drawn frame, w is the view distance. The renderer swaps mFullTransform while it draws, not the saved copy
+static Fvector4 box_corner_clip(const Fbox& box, int index)
+{
+	Fvector corner;
+	box.getpoint(index, corner);
+
+	Fvector4 clip;
+	Device.mFullTransform_saved.transform(clip, Fvector4().set(corner.x, corner.y, corner.z, 1.f));
+	return clip;
+}
+
+// Whether the last drawn frame shows only the scope of a second viewport. isCamReady is about the camera set last, isFrameHidden about
+// the frame that ended last, which during rendering is the one before
+static bool is_scope_frame()
+{
+	return Device.m_SecondViewport.isCamReady || (!Device.isRendering && Device.m_SecondViewport.isFrameHidden);
+}
+
+// Whether the last drawn frame has the camera the game set last. The precache turns the drawn view and leaves mInvView and mInvProject
+static bool is_game_camera()
+{
+	const Fmatrix drawn = Fmatrix().invert(Device.mView_saved);
+	return Device.vCameraPosition.similar(Device.vCameraPosition_saved, EPS) &&
+		Device.mInvView.k.similar(drawn.k, EPS) && Device.mInvView.j.similar(drawn.j, EPS) &&
+		fsimilar(Device.mInvProject._22 * Device.mProject_saved._22, 1.f, EPS);
+}
+
+// False only when all corners are behind the camera or past the same edge of the screen widened by margin.
+// The answer is true whenever the last drawn frame does not tell what the player sees
+bool box_in_view(const Fvector& pos, float half_width, float height, float margin)
+{
+	Fbox box;
+	if (!standing_box(pos, half_width, height, box) || !_valid(margin) || margin < 0.f || !level_is_drawn())
+		return true;
+
+	if (is_scope_frame() || !is_game_camera())
+		return true;
+
+	enum { past_left = 1, past_right = 2, past_bottom = 4, past_top = 8, past_camera = 16 };
+	u32 past = past_left | past_right | past_bottom | past_top | past_camera;
+	for (int i = 0; past && i < 8; ++i)
+	{
+		const Fvector4 clip = box_corner_clip(box, i);
+		const float edge = clip.w * (1.f + margin);
+		if (!(clip.x < -edge)) past &= ~past_left;
+		if (!(clip.x > edge)) past &= ~past_right;
+		if (!(clip.y < -edge)) past &= ~past_bottom;
+		if (!(clip.y > edge)) past &= ~past_top;
+		if (!(clip.w <= 0.f)) past &= ~past_camera;
+	}
+
+	return !past;
+}
+
+static bool box_is_on_screen(const Fbox& box)
+{
+	for (int i = 0; i < 8; ++i)
+	{
+		const Fvector4 clip = box_corner_clip(box, i);
+		if (!(_abs(clip.x) <= clip.w && _abs(clip.y) <= clip.w && clip.z > 0.f && clip.z < clip.w))
+			return false;
+	}
+
+	return true;
+}
+
+// Whether the renderer's occlusion map of the last drawn frame covers the box
+static bool map_covers(const Fbox& box)
+{
+	// The map is redrawn during rendering. Nothing is drawn into a minimized window, with r2_mt off not even the map
+	if (Device.isRendering || IsIconic(Device.m_hWnd))
+		return false;
+
+	float depth = 0.f;
+	for (int i = 0; i < 8; ++i)
+		depth = _max(depth, box_corner_clip(box, i).w);
+
+	// The map is 64 cells wide and high, and its test can skip the cell that holds the left or the top edge of a box.
+	// One more cell on each side, measured at the farthest corner, makes up for it
+	Fbox grown = box;
+	grown.grow(depth / (32.f * _min(Device.mProject_saved._11, Device.mProject_saved._22)));
+
+	// Off the screen the map answers from its edge, past the far plane it covers everything
+	return box_is_on_screen(grown) && !::Render->occ_visible(grown);
+}
+
+static BOOL sight_hit_callback(collide::rq_result& result, LPVOID params)
+{
+	const CDB::TRI* T = Level().ObjectSpace.GetStaticTris() + result.element;
+	const SGameMtl* mtl = GMLib.GetMaterialByIdx(T->material);
+
+	// The factor of materials\glass is 0, NPCs do not see through a static window but the player does
+	bool& blocked = *(bool*)params;
+	blocked = fis_zero(mtl->fVisTransparencyFactor) && !strstr(*mtl->m_Name, "glass");
+	return !blocked;
+}
+
+// How far from the eye the near plane cuts the sight along dir, off the screen as far as in a corner of the screen
+static float near_clip(const Fvector& dir)
+{
+	const Fmatrix& project = Device.mProject_saved;
+
+	// The view around a scope is wider than the frame of its second viewport
+	const float corner = is_scope_frame() ? 2.f : _sqrt(1.f + 1.f / _sqr(project._11) + 1.f / _sqr(project._22));
+	return -project._43 / project._33 / _max(dir.dotproduct(Device.mInvView.k), 1.f / corner);
+}
+
+// Whether opaque static geometry crosses the sight behind the near plane and more than half a metre before the end
+static bool sight_is_blocked(const Fvector& eye, const Fvector& end)
+{
+	Fvector dir = Fvector().sub(end, eye);
+	const float distance = dir.magnitude();
+	if (distance <= .5f)
+		return false;
+
+	dir.div(distance);
+
+	// The player sees through what is nearer than the near plane
+	const float skip = near_clip(dir);
+	const float range = distance - skip - .5f;
+	if (range <= EPS)
+		return false;
+
+	static thread_local collide::rq_results RQR;
+	const collide::ray_defs RD(Fvector().mad(eye, dir, skip), dir, range, CDB::OPT_CULL, collide::rqtStatic);
+	bool blocked = false;
+	Level().ObjectSpace.RayQuery(RQR, RD, sight_hit_callback, &blocked, nullptr, nullptr);
+	return blocked;
+}
+
+// Whether the level hides the box from the camera, by_map when the occlusion map told it without rays.
+// The answer is false whenever that is not certain
+bool box_occluded(const Fvector& pos, float half_width, float height, bool& by_map)
+{
+	by_map = false;
+
+	const Fvector& eye = Device.vCameraPosition_saved;
+	Fbox box;
+	if (!standing_box(pos, half_width, height, box) || !level_is_drawn() || box.contains(eye))
+		return false;
+
+	// The camera jumped in this frame, the last drawn one shows another place. A step of the player is not a jump
+	if (Device.vCameraPosition.distance_to_sqr(eye) > _sqr(.5f))
+		return false;
+
+	by_map = map_covers(box);
+	if (by_map)
+		return true;
+
+	Fvector ends[14];
+	ends[0].set(pos.x, box.max.y, pos.z);
+	ends[1].set(pos.x, pos.y + height * .5f, pos.z);
+	box.getpoints(ends + 2);
+
+	// The ground can hide the lower corners alone, so they are tested a bit higher too
+	box.min.y += _min(.3f, height * .5f);
+	for (int i = 0; i < 4; ++i)
+		box.getpoint(i, ends[10 + i]);
+
+	for (const Fvector& end : ends)
+	{
+		if (!sight_is_blocked(eye, end))
+			return false;
+	}
+
+	return true;
+}
+
 Fvector2 get_texture_size(LPCSTR name)
 {
 	Fvector2 size;
@@ -3467,6 +3650,8 @@ void CLevel::script_register(lua_State* L)
 
 			def("game_id", &GameID),
 			def("ray_pick", &ray_pick),
+			def("box_in_view", &box_in_view),
+			def("box_occluded", &box_occluded, pure_out_value<4>()),
 
 			def("press_action", &LevelPressAction),
 			def("release_action", &LevelReleaseAction),
