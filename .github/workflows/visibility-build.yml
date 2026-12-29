@@ -1,0 +1,56 @@
+# Builds the engine on the topic branches alone: one configuration on lz/visibility-ci, every one on
+# lz/visibility-ci-all. Follows msbuild.yml's build job; it packs no gamedata and releases nothing.
+name: Visibility build
+
+on:
+  push:
+    branches: ["lz/visibility-ci", "lz/visibility-ci-all"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: visibility-build-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.buildconf }}
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        buildconf: ${{ fromJSON(github.ref_name == 'lz/visibility-ci-all' && '["DX11","DX10","DX9","DX8","DX11-AVX","DX10-AVX","DX9-AVX","DX8-AVX"]' || '["DX11-AVX"]') }}
+
+    steps:
+    - name: Configure page file
+      uses: al-cheb/configure-pagefile-action@86589fd789a4de3e62ba628dda2cb10027b66d67 # v1.3
+      with:
+        minimum-size: 8GB
+        maximum-size: 8GB
+        disk-root: "C:"
+
+    - name: Checkout
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        lfs: true
+        submodules: true
+        persist-credentials: false
+
+    - name: Set up MSBuild
+      uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+      with:
+        vs-version: "[18.0, 19.0)"
+        msbuild-architecture: "x64"
+
+    - name: Build
+      run: msbuild /p:Configuration=${{ matrix.buildconf }} src/engine-vs2026.sln
+
+    - name: Upload the exe
+      uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+      with:
+        name: ${{ matrix.buildconf }}-exe
+        path: ./_build/_game/bin_dbg/*.exe
+        if-no-files-found: error
+        retention-days: 7
